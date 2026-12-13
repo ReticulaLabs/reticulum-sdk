@@ -383,8 +383,13 @@ impl BackboneClient {
     }
 
     pub fn new_from_stream<T: Into<String>>(addr: T, stream: TcpStream) -> Self {
+        // Accepted connections have no configured interface name, so default
+        // the name to the peer address. Without this, inbound backbone peers
+        // show up with an empty name in RPC interface listings and cannot be
+        // correlated with the address they connected from.
+        let addr = addr.into();
         Self {
-            addr: addr.into(),
+            addr: addr.clone(),
             stream: Some(stream),
             bitrate: configured_bitrate(BACKBONE_DEFAULT_BITRATE),
             hw_mtu: BACKBONE_DEFAULT_HW_MTU,
@@ -392,7 +397,7 @@ impl BackboneClient {
             ifac_netkey: None,
             mode: InterfaceMode::Full,
             gravity: 0,
-            name: String::new(),
+            name: addr,
         }
     }
 
@@ -909,5 +914,35 @@ mod tests {
             .with_ifac(None, None)
             .with_interface_mode(InterfaceMode::Internal);
         assert_eq!(child_internal.interface_mode(), InterfaceMode::Internal);
+    }
+
+    #[test]
+    fn client_name_can_be_configured() {
+        let client = BackboneClient::new("127.0.0.1:0").with_name("custom".to_string());
+        assert_eq!(client.name(), "custom");
+    }
+
+    /// Regression test: inbound backbone connections are spawned with
+    /// `new_from_stream`, which has no configured interface name. It must
+    /// default the name to the peer address so RPC interface listings and
+    /// metrics can identify the connected peer instead of showing an empty
+    /// string (and, in the router, falling back to "remote").
+    #[tokio::test]
+    async fn stream_client_defaults_name_to_peer_address() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let listen_addr = listener.local_addr().expect("local_addr");
+        let connect = tokio::spawn(async move {
+            tokio::net::TcpStream::connect(listen_addr)
+                .await
+                .expect("connect to listener")
+        });
+        let (stream, _peer) = listener.accept().await.expect("accept");
+        connect.await.expect("connect task");
+
+        let peer = "[::ffff:192.0.2.7]:4242";
+        let client = BackboneClient::new_from_stream(peer, stream);
+        assert_eq!(client.name(), peer);
     }
 }
