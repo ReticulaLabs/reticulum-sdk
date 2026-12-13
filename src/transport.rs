@@ -3230,9 +3230,14 @@ async fn handle_link_request_as_intermediate(
     };
 
     // The path-MTU clamp may rewrite the link-request signalling bytes, which
-    // changes the packet hash.  If the forwarded packet is byte-identical to
-    // the inbound request, its hash is already in the duplicate cache (the
-    // inbound filter inserted it); otherwise it needs its own cache entry.
+    // changes the packet hash.  The header re-stamp above (Type2/Transport ->
+    // Type1/Broadcast) does NOT change it: `Packet::hash` hashes only the low
+    // nibble of the flags byte, the destination, the context and the data,
+    // mirroring Python's `Packet.get_hashable_part()`.  So the forwarded
+    // packet's hash matches the inbound request's hash — which the inbound
+    // duplicate filter inserted — exactly when the data is unchanged.
+    // Otherwise the rewritten packet needs its own cache entry or an echo of
+    // it would not be recognised as a duplicate.
     let already_cached = forwarded.data.as_slice() == packet.data.as_slice();
     send_to_next_hop(forwarded, handler, pending, next_hop_iface, already_cached).await;
 }
@@ -6498,6 +6503,223 @@ mod tests {
             pending.messages.len(),
             0,
             "looped link request must not be re-forwarded"
+        );
+    }
+
+    /// Reticulum's packet hash is deliberately hop- and header-type-invariant:
+    /// `Packet::hash` hashes only the low nibble of the flags byte, the
+    /// destination, the context and the data, matching Python's
+    /// `Packet.get_hashable_part()`. On the final hop a forwarded link request
+    /// is re-stamped from Type2/Transport to Type1/Broadcast. That re-stamp
+    /// therefore *preserves* the duplicate-cache key, so the inbound filter's
+    /// cache entry remains valid and the forwarded copy must stay marked as
+    /// already cached.
+    #[tokio::test]
+    async fn final_hop_link_request_rewrite_preserves_duplicate_cache_key() {
+        let mut config = TransportConfig::default();
+        // Isolate the header rewrite. With MTU discovery enabled the clamp can
+        // also rewrite the signalling bytes, which changes the hash for a
+        // separate reason.
+        config.set_link_mtu_discovery(false);
+        let transport = Transport::new(config);
+        let handler = transport.get_handler();
+        let mut rng = UnwrapErr(SysRng);
+
+        let remote_destination = SingleInputDestination::new(
+            PrivateIdentity::new_from_rand(&mut rng),
+            DestinationName::new("example_utilities", "link.finalhop"),
+        );
+
+        // Direct announce one hop away on the egress interface: the path to
+        // the destination is one hop, so the next link request has zero hops
+        // remaining and must be delivered as a Type1 packet.
+        let mut announce = remote_destination
+            .announce(&mut rng, None)
+            .expect("valid announce");
+        announce.header.hops = 1;
+
+        let ingress_iface = AddressHash::new_from_slice(b"ingress-iface");
+        let egress_iface = AddressHash::new_from_slice(b"egress-iface");
+
+        let mut pending = PendingSends::new();
+        {
+            let mut h = handler.lock().await;
+            handle_announce(&announce, &mut *h, &mut pending, egress_iface, None, None).await;
+        }
+
+        // Build the link request as the initiator would, then simulate it
+        // having been relayed by one transport node: Type2 with a transport
+        // header and one hop already taken.
+        let event_tx = handler.lock().await.link_in_event_tx.clone();
+        let mut initiator = Link::new(remote_destination.desc, event_tx);
+        let mut request_packet = initiator.request(None);
+        request_packet.header.header_type = HeaderType::Type2;
+        request_packet.header.propagation_type = PropagationType::Transport;
+        request_packet.header.hops = 1;
+        request_packet.transport = Some(AddressHash::new_from_slice(b"prev-hop-transport"));
+
+        let mut pending = PendingSends::new();
+        {
+            let mut h = handler.lock().await;
+            handle_link_request(&request_packet, ingress_iface, &mut *h, &mut pending).await;
+        }
+
+        assert_eq!(pending.messages.len(), 1, "link request must be forwarded");
+        let forwarded = &pending.messages[0];
+        assert_eq!(
+            forwarded.message.tx_type,
+            TxMessageType::Direct(egress_iface)
+        );
+        assert_eq!(
+            forwarded.message.packet.header.header_type,
+            HeaderType::Type1
+        );
+        assert_eq!(
+            forwarded.message.packet.header.propagation_type,
+            PropagationType::Broadcast
+        );
+        assert_eq!(forwarded.message.packet.transport, None);
+        assert_eq!(
+            forwarded.message.packet.hash(),
+            request_packet.hash(),
+            "the Type2 -> Type1 re-stamp is hash-invariant"
+        );
+        assert!(
+            forwarded.already_cached,
+            "the inbound duplicate-cache entry still covers the rewritten packet"
+        );
+    }
+
+    /// When MTU discovery rewrites the link-request signalling bytes, the data
+    /// (and therefore the packet hash) changes. The forwarded copy must then
+    /// get its own duplicate-cache entry instead of reusing the inbound one.
+    #[tokio::test]
+    async fn mtu_clamped_link_request_gets_its_own_duplicate_cache_entry() {
+        // Default config has link-MTU discovery enabled. No interfaces are
+        // registered in this test, so the clamp strips the 3-byte signalling
+        // trailer from the link request.
+        let transport = Transport::new(TransportConfig::default());
+        let handler = transport.get_handler();
+        let mut rng = UnwrapErr(SysRng);
+
+        let remote_destination = SingleInputDestination::new(
+            PrivateIdentity::new_from_rand(&mut rng),
+            DestinationName::new("example_utilities", "link.mtuclamp"),
+        );
+        let mut announce = remote_destination
+            .announce(&mut rng, None)
+            .expect("valid announce");
+        announce.header.header_type = HeaderType::Type2;
+        announce.header.propagation_type = PropagationType::Transport;
+        announce.header.hops = 2;
+        announce.transport = Some(AddressHash::new_from_slice(b"next-hop-transport"));
+
+        let ingress_iface = AddressHash::new_from_slice(b"ingress-iface");
+        let egress_iface = AddressHash::new_from_slice(b"egress-iface");
+
+        let mut pending = PendingSends::new();
+        {
+            let mut h = handler.lock().await;
+            handle_announce(&announce, &mut *h, &mut pending, egress_iface, None, None).await;
+        }
+
+        let event_tx = handler.lock().await.link_in_event_tx.clone();
+        let mut initiator = Link::new(remote_destination.desc, event_tx);
+        let mut request_packet = initiator.request(None);
+        request_packet.header.header_type = HeaderType::Type2;
+        request_packet.header.propagation_type = PropagationType::Transport;
+        request_packet.header.hops = 1;
+        request_packet.transport = Some(AddressHash::new_from_slice(b"prev-hop-transport"));
+
+        let mut pending = PendingSends::new();
+        {
+            let mut h = handler.lock().await;
+            handle_link_request(&request_packet, ingress_iface, &mut *h, &mut pending).await;
+        }
+
+        assert_eq!(pending.messages.len(), 1, "link request must be forwarded");
+        let forwarded = &pending.messages[0];
+        assert_ne!(
+            forwarded.message.packet.data.as_slice(),
+            request_packet.data.as_slice(),
+            "the MTU clamp must have rewritten the signalling bytes"
+        );
+        assert_ne!(
+            forwarded.message.packet.hash(),
+            request_packet.hash(),
+            "rewritten data must produce a new duplicate-cache key"
+        );
+        assert!(
+            !forwarded.already_cached,
+            "the rewritten packet must be inserted into the duplicate cache"
+        );
+    }
+
+    /// Companion to `final_hop_link_request_rewrite_preserves_duplicate_cache_key`:
+    /// when the forwarded packet keeps its Type2 header and unchanged data,
+    /// its hash matches the inbound request and the duplicate-cache
+    /// optimisation must still be used.
+    #[tokio::test]
+    async fn multihop_link_request_keeps_duplicate_cache_shortcut() {
+        let mut config = TransportConfig::default();
+        config.set_link_mtu_discovery(false);
+        let transport = Transport::new(config);
+        let handler = transport.get_handler();
+        let mut rng = UnwrapErr(SysRng);
+
+        let remote_destination = SingleInputDestination::new(
+            PrivateIdentity::new_from_rand(&mut rng),
+            DestinationName::new("example_utilities", "link.multihop"),
+        );
+        let mut announce = remote_destination
+            .announce(&mut rng, None)
+            .expect("valid announce");
+        announce.header.header_type = HeaderType::Type2;
+        announce.header.propagation_type = PropagationType::Transport;
+        announce.header.hops = 2;
+        announce.transport = Some(AddressHash::new_from_slice(b"next-hop-transport"));
+
+        let ingress_iface = AddressHash::new_from_slice(b"ingress-iface");
+        let egress_iface = AddressHash::new_from_slice(b"egress-iface");
+
+        let mut pending = PendingSends::new();
+        {
+            let mut h = handler.lock().await;
+            handle_announce(&announce, &mut *h, &mut pending, egress_iface, None, None).await;
+        }
+
+        let event_tx = handler.lock().await.link_in_event_tx.clone();
+        let mut initiator = Link::new(remote_destination.desc, event_tx);
+        let mut request_packet = initiator.request(None);
+        request_packet.header.header_type = HeaderType::Type2;
+        request_packet.header.propagation_type = PropagationType::Transport;
+        request_packet.header.hops = 1;
+        request_packet.transport = Some(AddressHash::new_from_slice(b"prev-hop-transport"));
+
+        let mut pending = PendingSends::new();
+        {
+            let mut h = handler.lock().await;
+            handle_link_request(&request_packet, ingress_iface, &mut *h, &mut pending).await;
+        }
+
+        assert_eq!(pending.messages.len(), 1, "link request must be forwarded");
+        let forwarded = &pending.messages[0];
+        assert_eq!(
+            forwarded.message.packet.header.header_type,
+            HeaderType::Type2
+        );
+        assert_eq!(
+            forwarded.message.packet.transport,
+            Some(AddressHash::new_from_slice(b"next-hop-transport"))
+        );
+        assert_eq!(
+            forwarded.message.packet.hash(),
+            request_packet.hash(),
+            "unchanged header and data keep the inbound duplicate-cache key"
+        );
+        assert!(
+            forwarded.already_cached,
+            "unchanged forwarded link request is already in the duplicate cache"
         );
     }
 
