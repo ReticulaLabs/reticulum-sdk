@@ -2258,6 +2258,16 @@ impl InterfaceManager {
                 }
             };
 
+            // Attribute the delay this interface imposed on its own schedule
+            // to its metrics counter. The caller sleeps once for the maximum
+            // wait across all target interfaces, but each interface's
+            // counter records its own pacing delay.
+            if wait > Duration::ZERO {
+                iface
+                    .pacing_wait_us
+                    .fetch_add(wait.as_micros() as u64, Ordering::Relaxed);
+            }
+
             if wait > max_wait {
                 max_wait = wait;
             }
@@ -2682,6 +2692,57 @@ mod tests {
             "larger payload should produce a longer pacing interval ({} > {})",
             wait_large.as_micros(),
             wait_small.as_micros(),
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pacing_wait_metric_accumulates_delays() {
+        let mut manager = InterfaceManager::new(4);
+        let bitrate = 1_000.0;
+        let channel = manager.new_channel_with_pacer(
+            4, None, false, None, None, Some(bitrate), None, InterfaceMode::Full, 0, true, false, true, Arc::new(Mutex::new(0.0)), Arc::new(AtomicU64::new(0)), String::new(), String::new(),
+        );
+        let iface = channel.address;
+        let mut receiver = channel.tx_channel;
+
+        time::advance(Duration::from_secs(10)).await;
+        task::yield_now().await;
+
+        // First packet after the idle gap is not paced, so it must not move
+        // the counter.
+        let msg1 = data_tx(iface, 100);
+        let wait1 = manager.send_pacing_delay(&msg1).await;
+        assert_eq!(wait1, Duration::ZERO);
+        assert_eq!(
+            manager.queue_lengths().await.interfaces[0].pacing_wait_us,
+            0,
+            "an unpaced packet must not be counted"
+        );
+        manager.send_flush(msg1).await;
+        assert!(receiver.try_recv().is_ok());
+
+        // Second packet is paced. The computed wait must be visible in the
+        // per-interface counter that feeds the Prometheus metrics.
+        let msg2 = data_tx(iface, 100);
+        let wait2 = manager.send_pacing_delay(&msg2).await;
+        assert!(wait2 > Duration::ZERO);
+        assert_eq!(
+            manager.queue_lengths().await.interfaces[0].pacing_wait_us,
+            wait2.as_micros() as u64,
+            "pacing delay must be added to pacing_wait_us"
+        );
+        time::advance(wait2).await;
+        manager.send_flush(msg2).await;
+        assert!(receiver.try_recv().is_ok());
+
+        // A third immediate packet accumulates on top of the previous delay.
+        let msg3 = data_tx(iface, 100);
+        let wait3 = manager.send_pacing_delay(&msg3).await;
+        assert!(wait3 > Duration::ZERO);
+        assert_eq!(
+            manager.queue_lengths().await.interfaces[0].pacing_wait_us,
+            wait2.as_micros() as u64 + wait3.as_micros() as u64,
+            "pacing_wait_us must accumulate across paced packets"
         );
     }
 
