@@ -63,6 +63,54 @@ pub const RAND_HASH_LENGTH: usize = 10;
 pub const MIN_ANNOUNCE_DATA_LENGTH: usize =
     PUBLIC_KEY_LENGTH * 2 + NAME_HASH_LENGTH + RAND_HASH_LENGTH + SIGNATURE_LENGTH;
 
+/// RNS 1.6+ appends an announce stamp extension payload to announce app_data:
+/// `[EXTPAYLOADMARKER, ext_flags, stamp[14], cost_lo, cost_hi]`.
+const ANNOUNCE_EXT_HEADER_LENGTH: usize = 2;
+const ANNOUNCE_EXT_STAMP_LENGTH: usize = 14;
+const ANNOUNCE_EXT_COST_LENGTH: usize = 2;
+const ANNOUNCE_EXT_PAYLOAD_LENGTH: usize =
+    ANNOUNCE_EXT_HEADER_LENGTH + ANNOUNCE_EXT_STAMP_LENGTH + ANNOUNCE_EXT_COST_LENGTH;
+/// Marker byte prefixed to the announce stamp extension payload. RNS never
+/// uses `0xC1` at msgpack object boundaries.
+const ANNOUNCE_EXT_PAYLOAD_MARKER: u8 = 0xC1;
+/// Maximum link-request cost representable in the extension trailer
+const ANNOUNCE_EXT_MAX_COST_FP: u32 = 100 << 8;
+
+/// Remove the RNS 1.6+ announce stamp extension payload from validated
+/// announce app_data, if present and well-formed.
+///
+/// Newer Reticulum nodes append an 18-byte trailer to announce app_data when
+/// announce stamps are enabled. The trailer is covered by the announce
+/// signature, so it must remain part of `app_data` during signature
+/// verification and only be stripped afterwards, matching the reference
+/// `Identity.validate_announce()`. Proof-of-work validation of the stamp is
+/// not implemented yet; only trailers matching the reference's `known_format`
+/// checks are removed here.
+fn strip_announce_ext_payload(app_data: &[u8]) -> &[u8] {
+    let Some(payload_start) = app_data.len().checked_sub(ANNOUNCE_EXT_PAYLOAD_LENGTH) else {
+        return app_data;
+    };
+
+    let payload = &app_data[payload_start..];
+    if payload[0] != ANNOUNCE_EXT_PAYLOAD_MARKER {
+        return app_data;
+    }
+
+    // The high bit of the final byte marks an unknown extended format.
+    let cost_anchor = payload[ANNOUNCE_EXT_PAYLOAD_LENGTH - 1];
+    if cost_anchor & 0x80 != 0 {
+        return app_data;
+    }
+
+    let cost_fp =
+        (u32::from(cost_anchor) << 8) | u32::from(payload[ANNOUNCE_EXT_PAYLOAD_LENGTH - 2]);
+    if cost_fp > ANNOUNCE_EXT_MAX_COST_FP {
+        return app_data;
+    }
+
+    &app_data[..payload_start]
+}
+
 #[derive(Copy, Clone)]
 pub struct DestinationName {
     pub hash: Hash,
@@ -206,7 +254,7 @@ impl DestinationAnnounce {
                 Some(ratchet.try_into().map_err(|_| RnsError::PacketError)?);
         }
 
-        Ok((destination, app_data))
+        Ok((destination, strip_announce_ext_payload(app_data)))
     }
 }
 
@@ -616,7 +664,10 @@ mod tests {
     use crate::serde::Serialize;
     use crate::test_vectors;
 
-    use super::{DestinationAnnounce, DestinationName, SingleInputDestination, RAND_HASH_LENGTH};
+    use super::{
+        ANNOUNCE_EXT_PAYLOAD_LENGTH, DestinationAnnounce, DestinationName, SingleInputDestination,
+        RAND_HASH_LENGTH,
+    };
 
     fn python_announce_rand_hash() -> [u8; RAND_HASH_LENGTH] {
         let timestamp = test_vectors::FIXED_ANNOUNCE_TIMESTAMP.to_be_bytes();
@@ -725,6 +776,113 @@ mod tests {
 
         assert_eq!(validated.desc.address_hash, dest.desc.address_hash);
         assert_eq!(emitted, b"signed-app-data");
+    }
+
+    /// Later reticulum implementations append an 18-byte stamp extension
+    /// payload to announce app_data: `[0xC1, flags, stamp[14], cost_lo,
+    /// cost_hi]`. `validate()` must verify the signature over the full
+    /// payload and then strip the trailer from the app_data returned to
+    /// applications.
+    #[test]
+    fn validate_strips_rns_announce_stamp_extension() {
+        let mut rng = UnwrapErr(SysRng);
+        let identity = PrivateIdentity::new_from_rand(&mut rng);
+        let destination =
+            SingleInputDestination::new(identity, DestinationName::new("test", "stamped"));
+
+        // Captured from a live RNS 1.6 announce for "noDNS1".
+        let name = b"noDNS1";
+        let ext_payload: [u8; ANNOUNCE_EXT_PAYLOAD_LENGTH] = [
+            0xC1, 0x00, 0x1A, 0x35, 0x07, 0xAC, 0x60, 0xEE, 0xDD, 0xE4, 0x89, 0x50, 0x38, 0xD5,
+            0xFC, 0xB0, 0xCD, 0x11,
+        ];
+        let mut app_data = name.to_vec();
+        app_data.extend_from_slice(&ext_payload);
+
+        // The trailer is part of the signed data, so signing the combined
+        // payload must validate before stripping.
+        let packet = destination
+            .announce(&mut rng, Some(app_data.as_slice()))
+            .expect("announce");
+        let (validated, emitted) = DestinationAnnounce::validate(&packet).expect("validates");
+        assert_eq!(validated.desc.address_hash, destination.desc.address_hash);
+        assert_eq!(emitted, name);
+
+        // An announce whose app_data consists solely of the extension payload
+        // yields empty app_data, matching the reference setting it to None.
+        let packet = destination
+            .announce(&mut rng, Some(ext_payload.as_slice()))
+            .expect("announce");
+        let (_, emitted) = DestinationAnnounce::validate(&packet).expect("validates");
+        assert!(emitted.is_empty());
+    }
+
+    #[test]
+    fn validate_strips_stamp_extension_from_msgpack_app_data() {
+        let mut rng = UnwrapErr(SysRng);
+        let identity = PrivateIdentity::new_from_rand(&mut rng);
+        let destination =
+            SingleInputDestination::new(identity, DestinationName::new("test", "stamped.msgpack"));
+
+        // Captured LXMF delivery announce app_data: msgpack
+        // `[b"Mobtui 📱", None, [0], None]` followed by the stamp trailer.
+        let raw = test_vectors::decode_hex(
+            "94c40b4d6f6274756920f09f93b1c09100c0c10026e6b0a1f83df7d64f59a25c27c5800c",
+        );
+        let expected = test_vectors::decode_hex("94c40b4d6f6274756920f09f93b1c09100c0");
+
+        let packet = destination
+            .announce(&mut rng, Some(raw.as_slice()))
+            .expect("announce");
+        let (_, emitted) = DestinationAnnounce::validate(&packet).expect("validates");
+        assert_eq!(emitted, expected.as_slice());
+    }
+
+    #[test]
+    fn validate_keeps_app_data_with_unrecognized_extension_trailer() {
+        let mut rng = UnwrapErr(SysRng);
+        let identity = PrivateIdentity::new_from_rand(&mut rng);
+        let destination =
+            SingleInputDestination::new(identity, DestinationName::new("test", "notstamped"));
+
+        let valid_trailer: [u8; ANNOUNCE_EXT_PAYLOAD_LENGTH] = [
+            0xC1, 0x00, 0x1A, 0x35, 0x07, 0xAC, 0x60, 0xEE, 0xDD, 0xE4, 0x89, 0x50, 0x38, 0xD5,
+            0xFC, 0xB0, 0xCD, 0x11,
+        ];
+
+        let mut wrong_marker = valid_trailer;
+        wrong_marker[0] = 0xC0;
+
+        let mut extended = valid_trailer;
+        extended[ANNOUNCE_EXT_PAYLOAD_LENGTH - 1] |= 0x80;
+
+        let mut cost_too_high = valid_trailer;
+        // 100.0039 in 8.8 fixed point exceeds STAMP_COST_CAP (100).
+        cost_too_high[ANNOUNCE_EXT_PAYLOAD_LENGTH - 2] = 0x01;
+        cost_too_high[ANNOUNCE_EXT_PAYLOAD_LENGTH - 1] = 0x64;
+
+        for trailer in [wrong_marker, extended, cost_too_high] {
+            let mut app_data = b"name".to_vec();
+            app_data.extend_from_slice(&trailer);
+
+            let packet = destination
+                .announce(&mut rng, Some(app_data.as_slice()))
+                .expect("announce");
+            let (_, emitted) = DestinationAnnounce::validate(&packet).expect("validates");
+            assert_eq!(
+                emitted,
+                app_data.as_slice(),
+                "unrecognized trailer must be left in app_data"
+            );
+        }
+
+        // Payloads shorter than the extension trailer cannot contain one.
+        let short = b"short-app-data".to_vec();
+        let packet = destination
+            .announce(&mut rng, Some(short.as_slice()))
+            .expect("announce");
+        let (_, emitted) = DestinationAnnounce::validate(&packet).expect("validates");
+        assert_eq!(emitted, short.as_slice());
     }
 
     #[test]
